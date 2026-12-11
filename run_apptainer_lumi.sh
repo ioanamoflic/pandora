@@ -75,5 +75,5 @@ fi
 mkdir -p "$DATA_ROOT"
 RUN_DIR="$(mktemp -d "$DATA_ROOT/pandora-${SLURM_JOB_ID}.XXXXXX")"
 RUN_DIR="$(CDPATH= cd -- "$RUN_DIR" && pwd)"
-echo "Pandora database and logs: $RUN_DIR/node-<id>"
+echo "Pandora database and logs: $RUN_DIR/node-<hostname>"
 launch_cluster_nodes singularity "$@"

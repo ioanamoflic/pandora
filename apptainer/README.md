@@ -82,9 +82,9 @@ high-level circuit, split further among its `--nproc` workers. For example,
 partition with `PANDORA_PARTITION` if needed; see
 [LUMI's partition limits](https://docs.lumi-supercomputer.eu/runjobs/scheduled-jobs/partitions/).
 
-Results stay in separate databases under the printed run directory's `node-0/`,
-`node-1/`, etc.; each contains `pgdata/` and `postgres.log`. They are not merged
-into a single database. A worker failure makes its node and the Slurm job fail.
+Results stay in separate databases under the printed run directory's
+`node-<hostname>/` directories (each holds the node's ID in `node-id`, plus
+`pgdata/` and `postgres.log`). They are not merged into a single database. A worker failure makes its node and the Slurm job fail.
 Copy the updated source files and all scripts in `apptainer/` to the cluster;
 the launcher binds the repository into the image, so these code changes do not
 require rebuilding the image.

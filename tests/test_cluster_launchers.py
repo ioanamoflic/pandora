@@ -95,6 +95,7 @@ class ClusterLauncherTests(unittest.TestCase):
                 self.assertEqual(password.stat().st_mode & 0o777, 0o600)
                 self.assertEqual(len(password.read_text()), 48)
                 directories = []
+                host = subprocess.run(['hostname', '-s'], capture_output=True, text=True).stdout.strip()
                 for rank, command in enumerate(containers):
                     self.assertIn(f'PANDORA_NODE_ID={rank}', command)
                     self.assertIn('PANDORA_NODE_COUNT=3', command)
@@ -103,7 +104,10 @@ class ClusterLauncherTests(unittest.TestCase):
                     self.assertEqual(command[-len(self.args):], self.args)
                     binding = next(arg for arg in command if arg.endswith(':/pandora-run'))
                     directory = Path(binding.rsplit(':', 1)[0])
-                    self.assertEqual(directory.name, f'node-{rank}')
+                    # Named after the host; this mock runs every rank on one machine,
+                    # so the later ranks append their node ID.
+                    self.assertEqual(directory.name, f'node-{host}' if rank == 0 else f'node-{host}-{rank}')
+                    self.assertEqual((directory / 'node-id').read_text(), f'{rank}\n')
                     self.assertTrue((directory / 'pgdata').is_dir())
                     self.assertEqual(directory.parent, run_dir)
                     node_password = directory / 'db-password'

@@ -14,7 +14,19 @@ if [[ ! "$NODE_ID" =~ ^[0-9]+$ ]] || ((NODE_ID >= NODES)); then
     echo "Invalid node ID: $NODE_ID for $NODES nodes" >&2
     exit 2
 fi
-NODE_DIR="$RUN_DIR/node-$NODE_ID"
+# Name the node's directory after its host. srun places one task per node,
+# so the name is unique within a job; if tasks ever share a machine (tests,
+# oversubscribed allocations), later ones append their node ID.
+HOST_NAME="$(hostname -s 2>/dev/null || hostname)"
+HOST_NAME="${HOST_NAME//[^A-Za-z0-9._-]/_}"
+NODE_DIR="$RUN_DIR/node-$HOST_NAME"
+if ! mkdir "$NODE_DIR" 2>/dev/null; then
+    NODE_DIR="$RUN_DIR/node-$HOST_NAME-$NODE_ID"
+    mkdir "$NODE_DIR"
+fi
+# The node ID (which part of the circuit this node decomposes) for the collector.
+printf '%s\n' "$NODE_ID" > "$NODE_DIR/node-id.tmp"
+mv "$NODE_DIR/node-id.tmp" "$NODE_DIR/node-id"
 mkdir -p "$NODE_DIR/pgdata" "$NODE_DIR/pgrun"
 if [[ -f "$RUN_DIR/db-password" ]]; then
     # Lets the job's central collector reach this node's database (see run_node.sh).

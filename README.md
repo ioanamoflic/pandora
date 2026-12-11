@@ -285,7 +285,8 @@ pandora-<jobid>.<unique-suffix>/
   collector.log          # central collector: one line per node visit, a summary per round
   collector-status.txt   # current table of all nodes (state, rows, last update)
   db-password            # per-job password for the collector's connections (mode 600)
-  node-0/
+  node-<hostname>/       # one per decomposition node, e.g. node-csl35
+    node-id              # the node's ID (which part of the circuit it decomposes)
     pgdata/
     pgrun/
     postgres.log
@@ -294,7 +295,7 @@ pandora-<jobid>.<unique-suffix>/
     progress.txt         # one progress bar per worker (work units done/total)
     finished             # decomposition done; waiting for the final count
     final-count          # the collector's final row count for this node
-  node-1/
+  node-<hostname>/
     ...
 ```
 

@@ -100,14 +100,21 @@ class CentralCollectorTests(unittest.TestCase):
         self.run_dir = Path(self.temp.name)
         self.visits = []
         self.servers = {}
-        for node in range(3):
-            (self.run_dir / f'node-{node}').mkdir()
+        for node in (0, 2):
+            self.add_node(node)
+
+    def node_dir(self, node):
+        return self.run_dir / f'node-cn{node:02d}'      # node-<hostname>
+
+    def add_node(self, node):
+        self.node_dir(node).mkdir()
+        (self.node_dir(node) / 'node-id').write_text(f'{node}\n')
 
     def endpoint(self, node, port):
-        (self.run_dir / f'node-{node}' / 'endpoint').write_text(f'host{node}\n{port}\nuser\npostgres\n')
+        (self.node_dir(node) / 'endpoint').write_text(f'host{node}\n{port}\nuser\npostgres\n')
 
     def mark(self, node, name):
-        (self.run_dir / f'node-{node}' / name).touch()
+        (self.node_dir(node) / name).touch()
 
     def collect(self, mode, script):
         """Run the collector against fake servers; script(visit_number) may change node files."""
@@ -142,10 +149,11 @@ class CentralCollectorTests(unittest.TestCase):
 
     def test_round_robin_until_every_node_has_a_final_count(self):
         self.endpoint(0, 5001)
-        self.endpoint(2, 5003)          # node 1 has not started its database yet
+        self.endpoint(2, 5003)          # node 1's directory does not even exist yet
 
         def script(visit):
             if visit == 2:
+                self.add_node(1)
                 self.endpoint(1, 5002)
             if visit == 4:
                 self.mark(0, 'finished')
@@ -157,17 +165,19 @@ class CentralCollectorTests(unittest.TestCase):
         nodes = [node for node, _ in self.visits]
         self.assertEqual(nodes[:2], [0, 2])          # round 1 skips the node without an endpoint
         self.assertIn(1, nodes[2:4])                 # ... and picks it up in round 2
-        final0 = (self.run_dir / 'node-0' / 'final-count').read_text()
-        self.assertIn('node=0 FINAL total=12 w0=5 w1=7', final0)
-        self.assertTrue((self.run_dir / 'node-1' / 'final-count').exists())
-        self.assertFalse((self.run_dir / 'node-2' / 'final-count').exists())
+        final0 = (self.node_dir(0) / 'final-count').read_text()
+        self.assertIn('node=0 host=cn00 FINAL total=12 w0=5 w1=7', final0)
+        self.assertTrue((self.node_dir(1) / 'final-count').exists())
+        self.assertFalse((self.node_dir(2) / 'final-count').exists())
         self.assertIn('collector exiting', log)
         status = (self.run_dir / 'collector-status.txt').read_text()
         self.assertIn('done=2', status)
         self.assertIn('stopped=1', status)
         self.assertIn('host0:5001', status)
+        self.assertIn('cn01', status)
 
     def test_fast_mode_reports_node_totals(self):
+        self.add_node(1)
         for node in range(3):
             self.endpoint(node, 5000 + node)
 
@@ -178,10 +188,11 @@ class CentralCollectorTests(unittest.TestCase):
 
         log = self.collect('fast', script)
         self.assertTrue(all(kind == 'fast' for _, kind in self.visits))
-        self.assertIn('node=2 FINAL total=3000', (self.run_dir / 'node-2' / 'final-count').read_text())
+        self.assertIn('node=2 host=cn02 FINAL total=3000', (self.node_dir(2) / 'final-count').read_text())
         self.assertIn('total=6000', log)
 
     def test_unreachable_finished_node_is_released_after_retries(self):
+        self.add_node(1)
         self.endpoint(0, 5001)
         self.mark(0, 'finished')
         self.mark(1, 'stopped')
@@ -198,4 +209,22 @@ class CentralCollectorTests(unittest.TestCase):
         import io
         with contextlib.redirect_stdout(io.StringIO()):
             asyncio.run(central.CentralCollector(args, 'secret').run())
-        self.assertIn('FINAL count failed', (self.run_dir / 'node-0' / 'final-count').read_text())
+        self.assertIn('FINAL count failed', (self.node_dir(0) / 'final-count').read_text())
+
+    def test_waits_for_nodes_that_never_appeared(self):
+        """A missing node directory keeps the collector running (it is still 'starting')."""
+        self.endpoint(0, 5001)
+        self.endpoint(2, 5003)
+        self.mark(0, 'finished')
+        self.mark(2, 'finished')
+        collector = central.CentralCollector(central.parse_args(
+            ['--run-dir', str(self.run_dir), '--nodes', '3']), 'secret')
+        collector.discover()
+        self.assertEqual([n.id for n in collector.nodes], [0, 2])
+        for node in (0, 2):
+            (self.node_dir(node) / 'final-count').touch()
+        self.assertFalse(collector.all_terminal())
+        self.add_node(1)
+        self.mark(1, 'stopped')
+        collector.discover()
+        self.assertTrue(collector.all_terminal())
