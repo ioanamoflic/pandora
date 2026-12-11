@@ -52,7 +52,16 @@ DB_NAME="${DB_SETTINGS[2]}"
 export PGHOST=127.0.0.1
 
 initdb -D "$PGDATA" -U "$PGUSER" --auth-local=trust --auth-host=trust
+COLLECTOR_PID=
+stop_collector() {
+    if [[ -n $COLLECTOR_PID ]]; then
+        kill "$COLLECTOR_PID" 2>/dev/null || true
+        wait "$COLLECTOR_PID" 2>/dev/null || true
+        COLLECTOR_PID=
+    fi
+}
 cleanup() {
+    stop_collector
     pg_ctl -D "$PGDATA" -m fast -w stop || true
 }
 trap cleanup EXIT
@@ -66,4 +75,17 @@ pg_ctl -D "$PGDATA" -l /pandora-run/postgres.log \
 if [[ "$DB_NAME" != postgres && "$DB_NAME" != template0 && "$DB_NAME" != template1 ]]; then
     createdb -- "$DB_NAME"
 fi
+
+# Progress bars: summary on stdout, one bar per worker in progress.txt.
+export PANDORA_PROGRESS_FILE=/pandora-run/progress.txt
+# Collector: rows written per worker, polled from this node's database.
+if [[ ${PANDORA_COLLECTOR:-1} != 0 ]]; then
+    python3 -u /pandora/src/pandora/db/collector.py --database "$DB_NAME" >> /pandora-run/collector.log 2>&1 &
+    COLLECTOR_PID=$!
+fi
 python3 -u "$@"
+if [[ -n $COLLECTOR_PID ]]; then
+    stop_collector
+    # Record the final per-worker row counts.
+    python3 -u /pandora/src/pandora/db/collector.py --database "$DB_NAME" --once >> /pandora-run/collector.log 2>&1 || true
+fi

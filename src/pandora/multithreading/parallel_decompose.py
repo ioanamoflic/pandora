@@ -7,27 +7,63 @@ from pandora.db.repository import GateRepository
 from pandora.translation.circuit_to_dag import PandoraWindowedBuilder
 from pandora.pyLIQTR.utils.circuit_decomposition import circuit_decompose_multi
 
-from pandora.util.qualtran_util import get_RSA, get_RSA_batch
+from pandora.multithreading.partition import plan_cuts, worker_slices
+from pandora.util.qualtran_util import (
+    decompose_op_range,
+    get_RSA,
+    get_RSA_batch,
+    unit_cost_prefix,
+)
+
+# get_RSA_batch / decompose_op_range expand the children of depth-2 ops
+# correctly; at depth 3 CModAddK ops would be left as undecomposed bloqs.
+HIGH_LEVEL_DEPTH = 2
+
+
+def build_high_level_ops(N: int, depth: int = HIGH_LEVEL_DEPTH) -> list:
+    """The shallow-decomposed RSA circuit as a flat op list (identical on every node)."""
+    circuit = circuit_decompose_multi(get_RSA(n=N), N=depth)
+    return [op for mom in circuit for op in mom]
+
+
+def plan_rsa_work(ops: list, container_id: int, n_containers: int, nprocs: int):
+    """Split the work across all n_containers * nprocs workers by estimated cost.
+
+    Every op is divided into units (the children of a splittable bloq, or one
+    unit otherwise). The cluster-wide unit sequence is cut into contiguous
+    ranges of roughly equal estimated cost; this node gets ranges
+    container_id * nprocs ... + nprocs - 1. Returns (slices per local worker,
+    per-op cost prefixes, total estimated cost).
+    """
+    cache: dict = {}
+    prefixes = [unit_cost_prefix(op, cache) for op in ops]
+    n_units = [len(p) - 1 for p in prefixes]
+    cuts = plan_cuts(prefixes, n_containers * nprocs)
+    slices = [worker_slices(cuts, container_id * nprocs + w, n_units) for w in range(nprocs)]
+    total = float(sum(p[-1] for p in prefixes))
+    return slices, prefixes, total
 
 
 def worker_entry(
     worker_id: int,
     nprocs: int,
-    container_id: int,
-    n_containers: int,
+    ops: list,
+    slices: list,
     window_size: int,
-    N: Optional[int],
     config_file: str = None,
+    progress_totals=None,
+    progress_done=None,
 ) -> None:
     asyncio.run(
         _worker_main(
             worker_id=worker_id,
             nprocs=nprocs,
-            container_id=container_id,
-            n_containers=n_containers,
-            config_file=config_file,
+            ops=ops,
+            slices=slices,
             window_size=window_size,
-            N=N,
+            config_file=config_file,
+            progress_totals=progress_totals,
+            progress_done=progress_done,
         )
     )
 
@@ -35,25 +71,25 @@ def worker_entry(
 async def _worker_main(
     worker_id: int,
     nprocs: int,
-    container_id: int,
-    n_containers: int,
+    ops: list,
+    slices: list,
     window_size: int,
-    N: Optional[int],
     config_file: str = None,
+    progress_totals=None,
+    progress_done=None,
 ) -> None:
-    proc_circuit = get_RSA(n=N)
-    circuit_decomposed_shallow = circuit_decompose_multi(proc_circuit, N=2)
+    """Decompose this worker's (op, unit range) slices and insert the gates.
 
-    high_level_op_list = [op for mom in circuit_decomposed_shallow for op in mom]
-    op_count = len(high_level_op_list)
+    `ops` is built once by the node's parent process and inherited through
+    fork, so workers neither rebuild nor copy the high-level circuit.
+    """
+    if progress_totals is not None:
+        progress_totals[worker_id] = sum(end - start for _, start, end, _ in slices)
 
-    container_start = (op_count * container_id) // n_containers
-    container_end = (op_count * (container_id + 1)) // n_containers
-    container_op_list = high_level_op_list[container_start:container_end]
-
-    container_op_count = len(container_op_list)
-    proc_start = (container_op_count * worker_id) // nprocs
-    proc_end = (container_op_count * (worker_id + 1)) // nprocs
+    on_child = None
+    if progress_done is not None:
+        def on_child():
+            progress_done[worker_id] += 1
 
     db = PandoraDB(config_file)
     await db.connect()
@@ -67,13 +103,14 @@ async def _worker_main(
             id_step=nprocs,
         )
 
-        for i, high_level_op in enumerate(container_op_list):
-            if not (proc_start <= i < proc_end):
-                continue
-
-            for batch, t in get_RSA_batch(
-                circuit=high_level_op,
+        for op_index, start, end, n_units in slices:
+            for batch in decompose_op_range(
+                ops[op_index],
                 window_size=window_size,
+                child_start=start,
+                child_end=None if end == n_units else end,
+                expected_children=n_units,
+                on_child=on_child,
             ):
                 for out in builder.consume(batch):
                     await repo.insert_copy(out)
@@ -93,6 +130,8 @@ async def _worker_main_verbose(
     window_size: int,
     N: Optional[int],
     config_file: str = None,
+    progress_totals=None,
+    progress_done=None,
 ) -> None:
     worker_label = str(worker_id)
 
@@ -121,6 +160,8 @@ async def _worker_main_verbose(
     proc_end = (container_op_count * (worker_id + 1)) // nprocs
 
     worker_op_list = container_op_list[proc_start:proc_end]
+    if progress_totals is not None:
+        progress_totals[worker_id] = len(worker_op_list)
 
     print(
         worker_label,
@@ -209,6 +250,9 @@ async def _worker_main_verbose(
                     "time_insert:", insert_time,
                     "time_builder_plus_insert:", builder_total,
                 )
+
+            if progress_done is not None:
+                progress_done[worker_id] += 1
 
         t_finalize = time.perf_counter()
         final = builder.finalize()

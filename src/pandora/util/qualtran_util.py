@@ -231,33 +231,160 @@ def decompose_modaddk(op: cirq.Operation) -> Iterator[cirq.Operation]:
     yield from generator_decompose(add_mod_op)
 
 
+def iter_bloq_children(bloq: Bloq) -> Iterator[cirq.Operation]:
+    """The direct children of a bloq, in the order the workers process them.
+
+    Each call builds a fresh circuit and qubit manager, so the children (and
+    their ancillas) are the same no matter which worker enumerates them.
+    """
+    limit = sys.getrecursionlimit()
+    gen = generator_decompose(bloq_to_cirq_circuit(bloq), keep=keep)
+    try:
+        yield from gen
+    finally:
+        # generator_decompose only restores the recursion limit when exhausted.
+        gen.close()
+        sys.setrecursionlimit(limit)
+
+
+def expand_child(op: cirq.Operation) -> Iterator[cirq.Operation]:
+    """Decompose one child of a bloq into Pandora-ingestible gates."""
+    if isinstance(op.gate, BloqAsCirqGate):
+        if isinstance(op.gate.bloq, TwoBitCSwap):
+            ctrl, x, y = op.qubits
+            yield cirq.CSWAP(ctrl, x, y)
+        elif isinstance(op.gate.bloq, CModAddK):
+            yield from decompose_cmodaddk(op)
+        else:
+            yield op
+    else:
+        yield op
+
+
 def decompose_qualtran_bloq_gate(
     bloq: Bloq,
     window_size: int,
+    child_start: int = 0,
+    child_end: int | None = None,
+    expected_children: int | None = None,
+    on_child=None,
 ) -> Iterator[list[cirq.Operation]]:
-    circuit = bloq_to_cirq_circuit(bloq)
+    """Decompose children [child_start, child_end) of `bloq` (default: all).
+
+    Children before child_start are enumerated but not expanded, which is
+    cheap. With child_end=None the enumeration runs to the end and, when
+    expected_children is given, the number of children is checked so that a
+    wrong work plan fails loudly instead of skipping or duplicating gates.
+    """
     window_ops: list[cirq.Operation] = []
+    count = 0
 
-    for op in generator_decompose(circuit, keep=keep):
-        if isinstance(op.gate, BloqAsCirqGate):
-            if isinstance(op.gate.bloq, TwoBitCSwap):
-                ctrl, x, y = op.qubits
-                window_ops.append(cirq.CSWAP(ctrl, x, y))
+    for index, op in enumerate(iter_bloq_children(bloq)):
+        count = index + 1
+        if child_end is not None and index >= child_end:
+            break
+        if index < child_start:
+            continue
 
-            elif isinstance(op.gate.bloq, CModAddK):
-                window_ops.extend(decompose_cmodaddk(op))
-
-            else:
-                window_ops.append(op)
-        else:
-            window_ops.append(op)
+        window_ops.extend(expand_child(op))
+        if on_child is not None:
+            on_child()
 
         if len(window_ops) >= window_size:
             yield window_ops
             window_ops = []
 
+    needed = child_end if child_end is not None else expected_children
+    if needed is not None and count < needed:
+        raise RuntimeError(f"{type(bloq).__name__} has {count} children; the work plan expected {needed}")
+    if child_end is None and expected_children is not None and count != expected_children:
+        raise RuntimeError(f"{type(bloq).__name__} has {count} children; the work plan expected {expected_children}")
+
     if window_ops:
         yield window_ops
+
+
+def splittable_bloq(op: cirq.Operation) -> Bloq | None:
+    """The bloq whose children get_RSA_batch would expand for this op, if any.
+
+    Mirrors get_RSA_batch: the op is first passed through generator_decompose;
+    if that yields exactly the op as a BloqAsCirqGate, its bloq's children are
+    the units of work. Anything else is a single indivisible unit.
+    """
+    limit = sys.getrecursionlimit()
+    gen = generator_decompose(op, keep=keep)
+    try:
+        first = next(gen, None)
+        if first is None or next(gen, None) is not None:
+            return None
+        return first.gate.bloq if isinstance(first.gate, BloqAsCirqGate) else None
+    finally:
+        gen.close()
+        sys.setrecursionlimit(limit)
+
+
+# Estimated leaf gates per unit, used only to balance work between workers.
+# Measured with get_RSA_batch at n=64/128:
+#   CModAddK on q qubits   ~43 q    (2801 gates for q=65, 5128 for q=129)
+#   QFTTextBook on q qubits ~1.5 q^2 (24704 gates for q=128)
+#   CSwap on q qubits       ~q/2     (64 gates for q=129)
+#   And, TwoBitCSwap, X, H, measurements: 1 gate
+CMODADDK_GATES_PER_QUBIT = 43
+QFT_GATES_PER_QUBIT_SQUARED = 1.5
+
+
+def estimate_child_cost(op: cirq.Operation) -> float:
+    q = len(op.qubits)
+    if isinstance(op.gate, BloqAsCirqGate) and isinstance(op.gate.bloq, CModAddK):
+        return float(CMODADDK_GATES_PER_QUBIT * q)
+    name = type(getattr(op.gate, "bloq", op.gate)).__name__
+    if name.startswith("QFT"):
+        return QFT_GATES_PER_QUBIT_SQUARED * q * q
+    return float(max(1, q // 2))
+
+
+def unit_cost_prefix(op: cirq.Operation, cache: dict) -> "np.ndarray":
+    """Cumulative estimated cost of the op's units (length = units + 1).
+
+    Ops with the same type and size are split the same way, so whether an op
+    is splittable, and its child pattern, are worked out once per (type, size)
+    and cached. (Checking a CSwap alone takes ~0.1 s, and there are 2n.)
+    """
+    import numpy as np
+
+    key = (type(getattr(op.gate, "bloq", op.gate)).__name__, len(op.qubits))
+    if key not in cache:
+        bloq = splittable_bloq(op)
+        if bloq is None:
+            cache[key] = np.array([0.0, estimate_child_cost(op)])
+        else:
+            costs = [estimate_child_cost(child) for child in iter_bloq_children(bloq)]
+            cache[key] = np.concatenate([[0.0], np.cumsum(costs)]) if costs else np.array([0.0, 1.0])
+    return cache[key]
+
+
+def decompose_op_range(
+    op: cirq.Operation,
+    window_size: int,
+    child_start: int = 0,
+    child_end: int | None = None,
+    expected_children: int | None = None,
+    on_child=None,
+) -> Iterator[list[cirq.Operation]]:
+    """Batches of ingestible gates for units [child_start, child_end) of op."""
+    bloq = splittable_bloq(op)
+    if bloq is not None:
+        yield from decompose_qualtran_bloq_gate(
+            bloq, window_size=window_size, child_start=child_start, child_end=child_end,
+            expected_children=expected_children, on_child=on_child,
+        )
+        return
+    if child_start != 0 or (child_end is not None and child_end != 1):
+        raise RuntimeError(f"op {op.gate} cannot be split, but the work plan split it")
+    for batch, _ in get_RSA_batch(circuit=op, window_size=window_size):
+        yield batch
+    if on_child is not None:
+        on_child()
 
 
 def get_pandora_compatible_circuit(

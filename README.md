@@ -227,10 +227,31 @@ The same RSA arguments apply to both cluster launchers:
 
 `--nodes 3 --nproc 4` starts **12 decomposition workers in total**, with one
 container and one PostgreSQL instance per node. The launcher assigns node IDs
-`0`, `1`, and `2` automatically. Each node receives a distinct contiguous chunk
-of the high-level circuit and splits that chunk among its local workers. The
-former `--container_id` option has been replaced by `--nodes`; do not submit a
-separate command for each chunk.
+`0`, `1`, and `2` automatically. The former `--container_id` option has been
+replaced by `--nodes`; do not submit a separate command for each chunk.
+
+On each node the parent process builds the high-level (depth-2) RSA circuit
+once, splits every large op into its direct children (a `CtrlScaleModAdd` into
+its n `CModAddK` steps), and cuts the resulting sequence of work units into
+`nodes x nproc` contiguous ranges of equal *estimated gate count*. Every node
+computes the same plan, takes its own `nproc` ranges, and forks the workers,
+which share the parent's circuit instead of rebuilding it. A split op produces
+exactly the same gates as an unsplit one. The parent prints the plan, e.g.
+`planned in 55s: 10242 high-level ops, 12589058 units cluster-wide; this node:
+749 units, 0.333% of the estimated work`.
+
+To preview how a run will be balanced before submitting it (and, with
+`--rate` from a short run's `collector.log`, roughly how long it will take):
+
+```bash
+singularity exec --bind $PWD:/pandora --env PYTHONPATH=/pandora/src apptainer/images/pandora.sif \
+    python3 /pandora/benchmarking/plan_partition.py --n 2048 --nodes 300 --workers 56 --rate 2500
+```
+
+Memory: the parent holds the high-level circuit (~0.8 GB at n=512, ~3 GB at
+n=1024, roughly 10 GB at n=2048) and each worker adds its own working memory,
+so request enough with `--mem` (the 8G in the example below is only enough
+for small runs).
 
 Each node stores its output in its own database. The databases are **not merged**
 into a single circuit database. A failed worker causes the job to report failure.
@@ -266,9 +287,34 @@ pandora-<jobid>.<unique-suffix>/
     pgrun/
     postgres.log
     db-settings
+    progress.txt     # one progress bar per worker (work units done/total)
+    collector.log    # rows written per worker, polled from this node's database
   node-1/
     ...
 ```
+
+#### Watching progress while the job runs
+
+Each node's parent process prints a summary bar to the job's `.out` file every
+30 s (`[pandora node 1/4] [#####-----] 120/700 units 17.1% eta ...`) and keeps
+`progress.txt` current with a bar per worker. A collector process inside every
+node's container connects to that node's PostgreSQL (on whichever port the
+launcher picked) and appends a line every 60 s with the number of
+`linked_circuit` rows each worker has written (rows are attributed through their
+`label` column, which holds the worker id), plus one final count when the
+decomposition ends. From the login node:
+
+```bash
+RUN=/path/to/pandora-<jobid>.<suffix>      # printed by the launcher
+watch -n 30 "cat $RUN/node-*/progress.txt"
+tail -n 1 $RUN/node-*/collector.log
+```
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `PANDORA_PROGRESS_INTERVAL` | `30` | Seconds between progress reports. |
+| `PANDORA_COLLECT_INTERVAL` | `60` | Seconds between collector polls. Each poll is a full `count(*)` over `linked_circuit`, so keep this large for very big runs. |
+| `PANDORA_COLLECTOR` | `1` | Set to `0` to disable the collector. |
 
 PostgreSQL stops when the node's command exits, but the data, selected connection
 settings, and logs are retained. Every invocation initializes fresh databases;

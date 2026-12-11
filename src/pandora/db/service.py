@@ -1,5 +1,6 @@
+import gc
+import multiprocessing
 import time
-from multiprocessing import Process
 from pathlib import Path
 from typing import Any, List, Optional
 
@@ -8,12 +9,18 @@ from pandora.db.repository import (
     GateRepository,
     GateLayerRepository
 )
-from pandora.multithreading.parallel_decompose import worker_entry
+from pandora.multithreading.parallel_decompose import build_high_level_ops, plan_rsa_work, worker_entry
+from pandora.multithreading.partition import slice_cost
+from pandora.multithreading.progress import NodeProgress, create_counters
 from pandora.translation.circuit_to_dag import PandoraWindowedBuilder
 from pandora.translation.translator import GLOBAL_IN_ID
 from pandora.widgetization.union_find import UnionFindWidgetizer
 
 BASE_DIR = Path(__file__).resolve().parent  # pandora/db/
+
+# Workers inherit the parent's high-level op list instead of rebuilding it,
+# so they must be forked (Python 3.14 defaults to forkserver on Linux).
+Process = multiprocessing.get_context("fork").Process
 
 
 class PandoraService:
@@ -64,9 +71,10 @@ class PandoraService:
         """
         Launch parallel decomposition workers.
 
-        Each worker:
-        - builds its assigned shard of the circuit
-        - converts batches to Pandora gates
+        The node's parent process builds the high-level op list once and
+        plans cost-balanced (op, child range) slices for all nodes x workers;
+        each forked worker then:
+        - decomposes only its slices into Pandora gates
         - inserts batches into the database via async repository calls
         """
         if nprocs < 1:
@@ -78,7 +86,21 @@ class PandoraService:
 
         effective_window_size = window_size or self.window_size
 
-        processes: list[Process] = []
+        t0 = time.time()
+        ops = build_high_level_ops(N)
+        slices, prefixes, total_cost = plan_rsa_work(ops, container_id, n_containers, nprocs)
+        node_units = sum(end - start for worker in slices for _, start, end, _ in worker)
+        node_cost = sum(slice_cost(prefixes, worker) for worker in slices)
+        all_units = sum(len(p) - 1 for p in prefixes)
+        print(
+            f"[pandora node {container_id}/{n_containers}] planned in {time.time() - t0:.1f}s: "
+            f"{len(ops)} high-level ops, {all_units} units cluster-wide; this node: "
+            f"{node_units} units, {100 * node_cost / total_cost:.3f}% of the estimated work",
+            flush=True,
+        )
+
+        processes = []
+        progress_totals, progress_done = create_counters(nprocs)
 
         for worker_id in range(nprocs):
             p = Process(
@@ -86,17 +108,30 @@ class PandoraService:
                 args=(
                     worker_id,
                     nprocs,
-                    container_id,
-                    n_containers,
+                    ops,
+                    slices[worker_id],
                     effective_window_size,
-                    N,
                     config_file,
+                    progress_totals,
+                    progress_done,
                 ),
             )
             processes.append(p)
 
+        # Move the op list out of the garbage collector's reach so the forked
+        # workers do not copy it page by page (measured at n=512: 3-44 MB
+        # private memory per worker instead of 120-160 MB).
+        gc.freeze()
         for p in processes:
             p.start()
+
+        progress = NodeProgress(
+            progress_totals,
+            progress_done,
+            node_id=container_id,
+            n_nodes=n_containers,
+        )
+        progress.monitor(lambda: any(p.is_alive() for p in processes))
 
         for p in processes:
             p.join()
