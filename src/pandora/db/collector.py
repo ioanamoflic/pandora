@@ -7,7 +7,9 @@ exports PGHOST/PGPORT/PGUSER) and logs one line per poll:
 
     2026-12-11T12:00:00 node=0 total=123456 delta=+2345 rate=39.1/s w0=61000 w1=62456
 
-Run inside the node's container (run_node.sh starts it automatically):
+During cluster runs the job-wide central_collector.py (which reuses
+count_rows from here) does the counting. This script remains for checking a
+single database by hand, from inside a node's container:
     python3 src/pandora/db/collector.py --database postgres --interval 60
     python3 src/pandora/db/collector.py --once
 """

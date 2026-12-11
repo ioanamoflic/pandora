@@ -38,10 +38,32 @@ parse_cluster_resources() {
 launch_cluster_nodes() {
     local runtime="$1"
     shift
+    local collector_pid=""
+    if [[ ${PANDORA_COLLECTOR:-1} != 0 ]]; then
+        # One collector for the whole job, running here (the job's first node).
+        # Node databases accept its network connections only with this
+        # per-job password; it never leaves the run directory.
+        (umask 077; od -An -tx1 -N24 /dev/urandom | tr -d ' \n' > "$RUN_DIR/db-password")
+        "$runtime" exec --cleanenv --containall \
+            --bind "$REPO_DIR:/pandora" --bind "$RUN_DIR:/pandora-runs" "$IMAGE" \
+            python3 -u /pandora/src/pandora/db/central_collector.py --run-dir /pandora-runs \
+            --nodes "$NODES" --workers "$WORKERS" --mode "${PANDORA_COLLECT_MODE:-exact}" \
+            --interval "${PANDORA_COLLECT_INTERVAL:-60}" --timeout "${PANDORA_COLLECT_TIMEOUT:-900}" \
+            >> "$RUN_DIR/collector.log" 2>&1 &
+        collector_pid=$!
+        echo "Central collector ($(hostname)): $RUN_DIR/collector.log, status: $RUN_DIR/collector-status.txt"
+    fi
     # One task per physical node; each task launches its own worker processes.
     # Use a shared script, because srun normally sends stdin only to task zero.
+    local status=0
     srun --nodes="$NODES" --ntasks="$NODES" --ntasks-per-node=1 \
         --cpus-per-task="$CPUS" --kill-on-bad-exit=1 --input=none \
         bash "$REPO_DIR/apptainer/slurm_node.sh" \
-        "$runtime" "$REPO_DIR" "$IMAGE" "$RUN_DIR" "$NODES" "$WORKERS" "$(id -un)" "$@"
+        "$runtime" "$REPO_DIR" "$IMAGE" "$RUN_DIR" "$NODES" "$WORKERS" "$(id -un)" "$@" || status=$?
+    if [[ -n $collector_pid ]]; then
+        # Normally it has already exited after collecting every node's final count.
+        kill "$collector_pid" 2>/dev/null || true
+        wait "$collector_pid" 2>/dev/null || true
+    fi
+    return "$status"
 }

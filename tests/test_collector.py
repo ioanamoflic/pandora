@@ -54,3 +54,148 @@ class CollectorTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+# --- Central (job-wide) collector -------------------------------------------
+
+asyncpg_stub = sys.modules['asyncpg']
+for _name in ('PostgresError', 'InterfaceError'):
+    if not hasattr(asyncpg_stub, _name):
+        setattr(asyncpg_stub, _name, type(_name, (Exception,), {}))
+if not hasattr(asyncpg_stub, 'UndefinedTableError'):
+    asyncpg_stub.UndefinedTableError = type('UndefinedTableError', (asyncpg_stub.PostgresError,), {})
+sys.path.insert(0, str(ROOT / 'src/pandora/db'))
+central = load('src/pandora/db/central_collector.py', 'pandora_central_collector')
+
+
+class FakeNodeConnection:
+    def __init__(self, server):
+        self.server = server
+        self.closed = False
+
+    async def execute(self, query):
+        pass
+
+    async def fetch(self, query):
+        return self.server.on_query('exact')
+
+    async def fetchval(self, query, table):
+        return self.server.on_query('fast')
+
+    def is_closed(self):
+        return self.closed
+
+    def terminate(self):
+        self.closed = True
+
+    async def close(self):
+        self.closed = True
+
+
+class CentralCollectorTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.run_dir = Path(self.temp.name)
+        self.visits = []
+        self.servers = {}
+        for node in range(3):
+            (self.run_dir / f'node-{node}').mkdir()
+
+    def endpoint(self, node, port):
+        (self.run_dir / f'node-{node}' / 'endpoint').write_text(f'host{node}\n{port}\nuser\npostgres\n')
+
+    def mark(self, node, name):
+        (self.run_dir / f'node-{node}' / name).touch()
+
+    def collect(self, mode, script):
+        """Run the collector against fake servers; script(visit_number) may change node files."""
+        test = self
+
+        class Server:
+            def __init__(self, node):
+                self.node = node
+            def on_query(self, kind):
+                test.visits.append((self.node, kind))
+                script(len(test.visits))
+                if kind == 'fast':
+                    return 1000 * (self.node + 1)
+                return [{'label': '0', 'n': 5}, {'label': '1', 'n': 7}]
+
+        async def connect(host, port, user, database, password, timeout):
+            assert password == 'secret'
+            node = int(host[4:])
+            return FakeNodeConnection(self.servers.setdefault(node, Server(node)))
+
+        asyncpg_stub.connect = connect
+        args = central.parse_args(['--run-dir', str(self.run_dir), '--nodes', '3', '--workers', '2',
+                                   '--mode', mode, '--interval', '0', '--poll', '0'])
+        import asyncio
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = asyncio.run(central.CentralCollector(args, 'secret').run())
+        self.assertEqual(code, 0)
+        return out.getvalue()
+
+    def test_round_robin_until_every_node_has_a_final_count(self):
+        self.endpoint(0, 5001)
+        self.endpoint(2, 5003)          # node 1 has not started its database yet
+
+        def script(visit):
+            if visit == 2:
+                self.endpoint(1, 5002)
+            if visit == 4:
+                self.mark(0, 'finished')
+            if visit == 6:
+                self.mark(1, 'finished')
+                self.mark(2, 'stopped')
+
+        log = self.collect('exact', script)
+        nodes = [node for node, _ in self.visits]
+        self.assertEqual(nodes[:2], [0, 2])          # round 1 skips the node without an endpoint
+        self.assertIn(1, nodes[2:4])                 # ... and picks it up in round 2
+        final0 = (self.run_dir / 'node-0' / 'final-count').read_text()
+        self.assertIn('node=0 FINAL total=12 w0=5 w1=7', final0)
+        self.assertTrue((self.run_dir / 'node-1' / 'final-count').exists())
+        self.assertFalse((self.run_dir / 'node-2' / 'final-count').exists())
+        self.assertIn('collector exiting', log)
+        status = (self.run_dir / 'collector-status.txt').read_text()
+        self.assertIn('done=2', status)
+        self.assertIn('stopped=1', status)
+        self.assertIn('host0:5001', status)
+
+    def test_fast_mode_reports_node_totals(self):
+        for node in range(3):
+            self.endpoint(node, 5000 + node)
+
+        def script(visit):
+            if visit == 3:
+                for node in range(3):
+                    self.mark(node, 'finished')
+
+        log = self.collect('fast', script)
+        self.assertTrue(all(kind == 'fast' for _, kind in self.visits))
+        self.assertIn('node=2 FINAL total=3000', (self.run_dir / 'node-2' / 'final-count').read_text())
+        self.assertIn('total=6000', log)
+
+    def test_unreachable_finished_node_is_released_after_retries(self):
+        self.endpoint(0, 5001)
+        self.mark(0, 'finished')
+        self.mark(1, 'stopped')
+        self.mark(2, 'stopped')
+
+        async def refuse(**kwargs):
+            raise OSError('connection refused')
+
+        asyncpg_stub.connect = refuse
+        args = central.parse_args(['--run-dir', str(self.run_dir), '--nodes', '3',
+                                   '--interval', '0', '--poll', '0'])
+        import asyncio
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()):
+            asyncio.run(central.CentralCollector(args, 'secret').run())
+        self.assertIn('FINAL count failed', (self.run_dir / 'node-0' / 'final-count').read_text())

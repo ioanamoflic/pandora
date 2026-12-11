@@ -16,12 +16,17 @@ if [[ ! "$NODE_ID" =~ ^[0-9]+$ ]] || ((NODE_ID >= NODES)); then
 fi
 NODE_DIR="$RUN_DIR/node-$NODE_ID"
 mkdir -p "$NODE_DIR/pgdata" "$NODE_DIR/pgrun"
-echo "Node $NODE_ID/$NODES on $(hostname): $WORKERS workers; data: $NODE_DIR; progress: $NODE_DIR/progress.txt; row counts: $NODE_DIR/collector.log"
+if [[ -f "$RUN_DIR/db-password" ]]; then
+    # Lets the job's central collector reach this node's database (see run_node.sh).
+    (umask 077; cp "$RUN_DIR/db-password" "$NODE_DIR/db-password")
+fi
+echo "Node $NODE_ID/$NODES on $(hostname): $WORKERS workers; data: $NODE_DIR; progress: $NODE_DIR/progress.txt"
 exec "$RUNTIME" exec --cleanenv --containall \
     --env "PANDORA_NODE_ID=$NODE_ID" --env "PANDORA_NODE_COUNT=$NODES" \
     --env "PANDORA_WORKER_COUNT=$WORKERS" \
     --env "PANDORA_PROGRESS_INTERVAL=${PANDORA_PROGRESS_INTERVAL:-30}" \
     --env "PANDORA_COLLECTOR=${PANDORA_COLLECTOR:-1}" \
-    --env "PANDORA_COLLECT_INTERVAL=${PANDORA_COLLECT_INTERVAL:-60}" \
+    --env "PANDORA_NODE_HOST=$(hostname)" \
+    --env "PANDORA_FINAL_COLLECT_WAIT=${PANDORA_FINAL_COLLECT_WAIT:-900}" \
     --bind "$REPO_DIR:/pandora" --bind "$NODE_DIR:/pandora-run" \
     "$IMAGE" bash /pandora/apptainer/run_node.sh "$DB_USER" "$@"

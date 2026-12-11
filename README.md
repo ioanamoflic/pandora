@@ -282,13 +282,18 @@ this layout:
 
 ```text
 pandora-<jobid>.<unique-suffix>/
+  collector.log          # central collector: one line per node visit, a summary per round
+  collector-status.txt   # current table of all nodes (state, rows, last update)
+  db-password            # per-job password for the collector's connections (mode 600)
   node-0/
     pgdata/
     pgrun/
     postgres.log
     db-settings
-    progress.txt     # one progress bar per worker (work units done/total)
-    collector.log    # rows written per worker, polled from this node's database
+    endpoint             # host, port, user, database of this node's PostgreSQL
+    progress.txt         # one progress bar per worker (work units done/total)
+    finished             # decomposition done; waiting for the final count
+    final-count          # the collector's final row count for this node
   node-1/
     ...
 ```
@@ -297,24 +302,49 @@ pandora-<jobid>.<unique-suffix>/
 
 Each node's parent process prints a summary bar to the job's `.out` file every
 30 s (`[pandora node 1/4] [#####-----] 120/700 units 17.1% eta ...`) and keeps
-`progress.txt` current with a bar per worker. A collector process inside every
-node's container connects to that node's PostgreSQL (on whichever port the
-launcher picked) and appends a line every 60 s with the number of
-`linked_circuit` rows each worker has written (rows are attributed through their
-`label` column, which holds the worker id), plus one final count when the
-decomposition ends. From the login node:
+`progress.txt` current with a bar per worker.
+
+One **central collector** per job counts the rows written so far. The launcher
+starts it next to itself (inside a batch job, on the first allocated node)
+before the node containers. Each node's PostgreSQL also listens on the cluster
+network; remote connections need the per-job password, while the node's own
+workers keep connecting over loopback. The collector reads every node's
+`endpoint`, visits the nodes one at a time, and logs the rows in that node's
+`linked_circuit` table. When a node's decomposition ends, the node keeps its
+database up until the collector has recorded its final count (at most
+`PANDORA_FINAL_COLLECT_WAIT` seconds); such nodes are served first. The
+collector exits once every node has a final count or has stopped.
+
+Two counting modes:
+
+- `exact` (default): rows per worker (`GROUP BY label`, the worker id). This
+  scans the whole table, so a round gets slow once tables hold billions of rows.
+- `fast`: rows per node from PostgreSQL's own insert counter. Cheap at any size;
+  readings between rounds move in steps, the final count is exact. **Use it for
+  large runs** (e.g. `export PANDORA_COLLECT_MODE=fast` for N=2048).
+
+From the login node:
 
 ```bash
 RUN=/path/to/pandora-<jobid>.<suffix>      # printed by the launcher
+cat $RUN/collector-status.txt              # all nodes at a glance
+tail -f $RUN/collector.log
 watch -n 30 "cat $RUN/node-*/progress.txt"
-tail -n 1 $RUN/node-*/collector.log
+cat $RUN/node-*/final-count                # after the run
 ```
+
+With an interactive `salloc` allocation the launcher (and so the collector) may
+run on the login node; it then needs network access to the compute nodes. In a
+batch job it runs on the first compute node.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `PANDORA_PROGRESS_INTERVAL` | `30` | Seconds between progress reports. |
-| `PANDORA_COLLECT_INTERVAL` | `60` | Seconds between collector polls. Each poll is a full `count(*)` over `linked_circuit`, so keep this large for very big runs. |
-| `PANDORA_COLLECTOR` | `1` | Set to `0` to disable the collector. |
+| `PANDORA_COLLECTOR` | `1` | `0` disables the central collector (databases then listen on loopback only). |
+| `PANDORA_COLLECT_MODE` | `exact` | `exact` (rows per worker) or `fast` (rows per node, cheap). |
+| `PANDORA_COLLECT_INTERVAL` | `60` | Seconds between collector rounds. |
+| `PANDORA_COLLECT_TIMEOUT` | `900` | Give up on one node's query after this many seconds. |
+| `PANDORA_FINAL_COLLECT_WAIT` | `900` | How long a finished node waits for its final count. |
 
 PostgreSQL stops when the node's command exits, but the data, selected connection
 settings, and logs are retained. Every invocation initializes fresh databases;

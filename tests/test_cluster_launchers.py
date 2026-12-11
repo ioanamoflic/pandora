@@ -84,8 +84,16 @@ class ClusterLauncherTests(unittest.TestCase):
                 for option in ('--nodes=3', '--ntasks=3', '--ntasks-per-node=1',
                                '--cpus-per-task=4', '--kill-on-bad-exit=1'):
                     self.assertIn(option, step)
-                containers = self.calls(runtime)
+                calls = self.calls(runtime)
+                containers = [c for c in calls if '/pandora/apptainer/run_node.sh' in c]
                 self.assertEqual(len(containers), 3)
+                collector, = [c for c in calls if '/pandora/src/pandora/db/central_collector.py' in c]
+                self.assertEqual(collector[collector.index('--nodes') + 1], '3')
+                self.assertEqual(collector[collector.index('--workers') + 1], '4')
+                run_dir = Path(next(a for a in collector if a.endswith(':/pandora-runs')).rsplit(':', 1)[0])
+                password = run_dir / 'db-password'
+                self.assertEqual(password.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(len(password.read_text()), 48)
                 directories = []
                 for rank, command in enumerate(containers):
                     self.assertIn(f'PANDORA_NODE_ID={rank}', command)
@@ -97,9 +105,26 @@ class ClusterLauncherTests(unittest.TestCase):
                     directory = Path(binding.rsplit(':', 1)[0])
                     self.assertEqual(directory.name, f'node-{rank}')
                     self.assertTrue((directory / 'pgdata').is_dir())
+                    self.assertEqual(directory.parent, run_dir)
+                    node_password = directory / 'db-password'
+                    self.assertEqual(node_password.read_text(), password.read_text())
+                    self.assertEqual(node_password.stat().st_mode & 0o777, 0o600)
+                    self.assertIn('PANDORA_COLLECTOR=1', command)
                     directories.append(directory)
                 self.assertEqual(len(set(directories)), 3)
                 self.assertFalse(self.calls('sbatch'))
+
+    def test_collector_can_be_disabled(self):
+        self.env.update(SLURM_JOB_ID='123', PANDORA_COLLECTOR='0')
+        result = self.run_launcher('run_apptainer_toubkal.sh')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls('apptainer')
+        self.assertEqual(len(calls), 3)
+        self.assertFalse(any('/pandora/src/pandora/db/central_collector.py' in c for c in calls))
+        for command in calls:
+            node_dir = Path(next(a for a in command if a.endswith(':/pandora-run')).rsplit(':', 1)[0])
+            self.assertFalse((node_dir / 'db-password').exists())
+            self.assertFalse((node_dir.parent / 'db-password').exists())
 
     def test_bad_resources_fail_before_submission(self):
         for args in (['main.py', 'rsa', '--nodes', '0'],
